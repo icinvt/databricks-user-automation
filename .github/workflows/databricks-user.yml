@@ -1,0 +1,155 @@
+# Backlog の課題から Databricks ユーザー追加の PR を作る。
+#  - 自動型A (mode=a): scripts/core だけで処理（Claude を使わない）
+#  - 自動型B (mode=b): Claude Code が Skill「databricks-user」を使って処理
+# 起動: Lambda からの repository_dispatch、または Actions 画面の「Run workflow」（手動テスト用）
+name: databricks-user
+
+on:
+  repository_dispatch:
+    types: [backlog-issue-created]
+  workflow_dispatch:
+    inputs:
+      issue_key:
+        description: "Backlog の課題キー（例: DBX-12）"
+        required: true
+      mode:
+        description: "a = スクリプトのみ / b = Claude Skill"
+        type: choice
+        options: [a, b]
+        default: a
+
+permissions:
+  contents: write       # ブランチの push
+  pull-requests: write  # PR の作成
+
+# 同じ課題が同時に2回走らないようにする
+concurrency:
+  group: databricks-user-${{ github.event.client_payload.issue_key || inputs.issue_key }}
+  cancel-in-progress: false
+
+jobs:
+  create-user-pr:
+    # リポジトリ変数 RUNNER_LABELS で切り替え。未設定なら GitHub ホスト（ubuntu-latest）
+    # Fargate ランナー（Lambda がジョブごとに起動）にするときは RUNNER_LABELS = ["dbx-fargate"]
+    # ※ Fargate の場合、手動実行は Run workflow ではなく Lambda のテスト実行から行う（ランナーが起動しないため）
+    runs-on: ${{ fromJSON(vars.RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    env:
+      ISSUE_KEY: ${{ github.event.client_payload.issue_key || inputs.issue_key }}
+      MODE: ${{ github.event.client_payload.mode || inputs.mode || 'a' }}
+      CI: "true"
+      BACKLOG_HOST: ${{ vars.BACKLOG_HOST }}
+      BACKLOG_API_KEY: ${{ secrets.BACKLOG_API_KEY }}
+      BACKLOG_FIELD_NAME: ${{ vars.BACKLOG_FIELD_NAME || '名前' }}
+      BACKLOG_FIELD_EMAIL: ${{ vars.BACKLOG_FIELD_EMAIL || 'メールアドレス' }}
+      BACKLOG_FIELD_GROUP: ${{ vars.BACKLOG_FIELD_GROUP || 'グループ' }}
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+      ALLOWED_EMAIL_DOMAINS: ${{ vars.ALLOWED_EMAIL_DOMAINS }}
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: 課題キーの形式チェック
+        run: |
+          echo "issue=$ISSUE_KEY mode=$MODE runner=$RUNNER_NAME"
+          echo "$ISSUE_KEY" | grep -Eq '^[A-Z][A-Z0-9_]*-[0-9]+$' || { echo "::error::課題キーの形式が不正: $ISSUE_KEY"; exit 1; }
+          echo "$MODE" | grep -Eq '^[ab]$' || { echo "::error::mode は a か b: $MODE"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Git の作成者名を設定
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: ツールの確認
+        run: python3 --version && git --version && gh --version | head -1
+
+      # ---------------- 自動型A: スクリプトだけで処理 ----------------
+      - name: "[A] 検証 → Terraform 作成 → PR"
+        if: env.MODE == 'a'
+        run: |
+          set +e
+          python3 -m scripts.core.run all "$ISSUE_KEY"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 2 ]; then
+            echo "::warning::申請内容に問題があるため PR は作らず、Backlog にコメントしました"
+            exit 0
+          fi
+          exit "$rc"
+
+      # ---------------- 自動型B: Claude Skill で処理 ----------------
+      - name: "[B] Claude Code の準備（未インストールなら入れる）"
+        if: env.MODE == 'b'
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if ! command -v claude >/dev/null 2>&1; then
+            curl -fsSL https://claude.ai/install.sh | bash
+          fi
+
+      - name: "[B] Skill を実行"
+        if: env.MODE == 'b'
+        env:
+          AUTH_MODE: ${{ vars.CLAUDE_AUTH_MODE || 'oauth' }}   # oauth / apikey / bedrock
+          OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          APIKEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          claude --version
+          # 認証情報は必ず1つだけにする（複数あると優先順位で別の認証が使われる）
+          unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK
+          case "$AUTH_MODE" in
+            oauth)   export CLAUDE_CODE_OAUTH_TOKEN="$OAUTH" ;;
+            apikey)  export ANTHROPIC_API_KEY="$APIKEY" ;;
+            bedrock) export CLAUDE_CODE_USE_BEDROCK=1 AWS_REGION="${AWS_REGION:-ap-northeast-1}" ;;
+            *) echo "::error::CLAUDE_AUTH_MODE が不正: $AUTH_MODE"; exit 1 ;;
+          esac
+          unset OAUTH APIKEY
+
+          claude -p "Skill databricks-user を使って、Backlog の課題 ${ISSUE_KEY} を処理してください。" \
+            --model sonnet \
+            --max-turns 30 \
+            --output-format json \
+            --allowedTools "Skill" "Read" "Write" \
+              "Bash(python3 -m scripts.core.run *)" "Bash(python3 -m scripts.core.run:*)" \
+              "Bash(terraform -chdir=terraform fmt *)" \
+            > claude-result.json || true
+
+          python3 - <<'EOF'
+          import json, sys
+          try:
+              r = json.load(open("claude-result.json"))
+          except Exception as e:
+              print("::error::Claude の結果を読めませんでした:", e); sys.exit(1)
+          print("is_error:", r.get("is_error"), "/ turns:", r.get("num_turns"), "/ cost_usd:", r.get("total_cost_usd"))
+          print("---- Claude の最終報告 ----")
+          print(r.get("result", ""))
+          if r.get("is_error"):
+              sys.exit(1)
+          EOF
+
+      - name: "[B] 結果の確認（PR ができたか、または申請不備か）"
+        if: env.MODE == 'b'
+        run: |
+          branch="backlog/$(echo "$ISSUE_KEY" | tr 'A-Z' 'a-z')"
+          url=$(gh pr list --head "$branch" --state open --json url -q '.[0].url' || true)
+          if [ -n "$url" ]; then
+            echo "PR: $url"
+          elif python3 -m scripts.core.run validate "$ISSUE_KEY" > /dev/null; then
+            echo "::error::申請内容は正しいのに PR がありません。Claude の報告を確認してください"
+            exit 1
+          else
+            echo "::warning::申請内容に問題があるため PR は作られていません（Backlog のコメントを確認）"
+          fi
+
+      - name: "[B] Claude の実行結果を保存"
+        if: always() && env.MODE == 'b'
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-result-${{ env.ISSUE_KEY }}
+          path: claude-result.json
+          if-no-files-found: ignore

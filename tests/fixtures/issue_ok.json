@@ -1,0 +1,11 @@
+{
+  "id": 1001,
+  "issueKey": "DBX-1",
+  "summary": "Databricksユーザー追加申請（山田太郎）",
+  "issueType": {"id": 1, "name": "Databricksユーザー申請"},
+  "customFields": [
+    {"id": 11, "fieldTypeId": 1, "name": "名前", "value": "山田　太郎"},
+    {"id": 12, "fieldTypeId": 1, "name": "メールアドレス", "value": " Taro.Yamada＠Example.com "},
+    {"id": 13, "fieldTypeId": 6, "name": "グループ", "value": {"id": 2, "name": "Data-Engineers"}}
+  ]
+}

@@ -1,0 +1,11 @@
+.env
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+__pycache__/
+.pytest_cache/
+.pr_body.tmp.md
+claude-result.json
+lambda/*.zip
+.pr_body_*.md

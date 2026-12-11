@@ -1,0 +1,30 @@
+{
+  "family": "dbx-gh-runner",
+  "requiresCompatibilities": ["FARGATE"],
+  "networkMode": "awsvpc",
+  "cpu": "1024",
+  "memory": "2048",
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "executionRoleArn": "arn:aws:iam::<ACCOUNT_ID>:role/ecsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "runner",
+      "image": "<ACCOUNT_ID>.dkr.ecr.ap-northeast-1.amazonaws.com/dbx-gh-runner:latest",
+      "essential": true,
+      "environment": [
+        { "name": "RUNNER_MAX_MINUTES", "value": "40" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/dbx-gh-runner",
+          "awslogs-region": "ap-northeast-1",
+          "awslogs-stream-prefix": "runner"
+        }
+      }
+    }
+  ]
+}
