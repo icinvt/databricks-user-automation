@@ -22,7 +22,7 @@ class BacklogClient:
         if not self.cfg.backlog_api_key:
             raise RuntimeError("BACKLOG_API_KEY が設定されていません")
         # キーは URL ではなくヘッダで送る（アクセスログに残さないため）
-        return {"X-Api-Key": self.cfg.backlog_api_key}
+        return {"Backlog-API-Key": self.cfg.backlog_api_key}
 
     def get_issue(self, issue_key: str) -> dict[str, Any]:
         return http.request("GET", self._url(f"/issues/{issue_key}"), headers=self._headers())
