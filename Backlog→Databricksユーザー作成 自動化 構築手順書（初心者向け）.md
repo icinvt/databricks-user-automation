@@ -6,7 +6,7 @@ Dec 11, 2026 · @HIROYUKI KAWAGUCHI
 
 3つの型は入口が違うだけで、検証・.tf作成・PR作成はすべて同じ `scripts/core` が行います。そのため、どの型で処理しても同じ申請からは同じ .tf ができます。
 
-&#91;embedded content: 構成図 · 3つの入口と共通スクリプト\]
+*Diagram: 3つの入口は、どれも同じ scripts/core に行き着く (構成図 · 3つの入口と共通スクリプト)*
 
 進め方は次の4ステップです。各ステップの最後にテストを行い、動くことを確かめてから次へ進みます。
 
@@ -40,7 +40,7 @@ Dec 11, 2026 · @HIROYUKI KAWAGUCHI
 ### Backlog
 
 - [x] **連携専用ユーザーのAPIキー**を発行する（個人設定 → API → 登録）。テスト中は自分のキーでも構いません
-- [x] スペースのドメインを控える（例：`yourspace.backlog.jp`。ブラウザのアドレスバーに表示されているもの）<https://testdev02.backlog.com/>
+- [x] スペースのドメインを控える（例：`yourspace.backlog.jp`。ブラウザのアドレスバーに表示されているもの）
 - [x] 対象プロジェクトのキーを控える（例：`DBX`）ACCT
 - [x] カスタム属性の**表示名**を確認する（既定では `名前` / `メールアドレス` / `グループ`。違う名前の場合は後で環境変数で指定します）
 - [x] （推奨）課題種別「Databricksユーザー申請」を作る。Lambdaがこの種別の課題だけを処理するようになります
@@ -58,7 +58,7 @@ Dec 11, 2026 · @HIROYUKI KAWAGUCHI
 ### Databricks
 
 - [x] **ワークスペース**を用意し、自分がワークスペース管理者であることを確認する（アカウントを作っただけでは、ワークスペースがない場合があります）
-- [x] ワークスペースのURLを控える（例：`https://dbc-xxxx.cloud.databricks.com`）<https://dbc-289d9877-7f3d.cloud.databricks.com/>
+- [x] ワークスペースのURLを控える（例：`https://dbc-xxxx.cloud.databricks.com`）
 - [x] **個人アクセストークン（PAT）**を発行する（右上のユーザー名 → Settings → Developer → Access tokens）。本番ではサービスプリンシパルに切り替えます
 - [x] テスト用のグループを2つ作る（例：`data-engineers`、`analysts`）。Settings → Identity and access → Groups
 
@@ -502,3 +502,59 @@ No.2 と No.3 は、表記揺れの吸収を見るテストです。A・Bどち�
 - [ ] ランナーのイメージを月1回更新する仕組みを作る（`build-and-push.sh` の定期実行など）
 - [ ] PRに `terraform plan` の結果を載せ、レビュアーが変更内容を確認してからマージできるようにする
 - [ ] mainブランチを保護し、レビュアー1名の承認をマージの条件にする（Settings → Branches）
+
+## Duet連携（構想：まだモデルが固定（Opus5.5）のため、使用量の消費が見合わず）
+
+Claude Duetを入口に加え、申請の検知からマージ後の通知までを自動で回す構想です。人が行うのはPRの承認だけになります。.tf の作成は従来どおり `scripts/core` が行うため、同じ申請からは同じ .tf ができます。
+
+### 役割分担
+
+| 担当 | 役割 | 動くタイミング |
+| --- | --- | --- |
+| Claude Duet | 未対応の申請と承認済みPRを探し、MCPサーバーのツールを呼ぶ。マージ済みなのに「処理済み」になっていない課題を見回る | 数時間おき |
+| MCPサーバー（AWS） | Backlogの読み書き、`scripts/core` の実行、PR作成、マージ前の確認 | Duetから呼ばれたとき |
+| GitHub Actions | apply、ブランチ削除、結果の通知、課題の状態と担当者の変更 | マージ直後 |
+
+### 処理の流れ
+
+1. Duetが `list_pending_requests` で「未対応」の申請を見つける
+2. `create_pr_for_request` が `scripts/core` で検証・.tf 作成・PR作成を行い、課題を「処理中」にする
+3. レビュアーがPRを承認する（人の作業はここだけ）
+4. Duetが `list_approved_prs` で承認済みPRを見つけ、`merge_pr` を呼ぶ
+5. マージをきっかけにActionsがapplyを実行する
+   - 成功：Backlogにコメント、状態を「処理済み」に、担当者を申請者に変更、ブランチを削除
+   - 失敗：Slackで管理者に通知、Backlogにコメント、状態は「処理中」のまま
+6. 申請者が結果を確認し、「完了」にする
+
+### MCPサーバーのツール
+
+| ツール | 内容 |
+| --- | --- |
+| `list_pending_requests` | 課題種別「Databricksユーザー申請」で状態が「未対応」の課題一覧を返す |
+| `get_request` | 課題から名前・メールアドレス・グループを読み取る |
+| `create_pr_for_request` | `scripts/core` を呼び、検証・.tf 作成・PR作成を行う |
+| `update_issue_status` | 課題の状態を更新し、コメントを残す |
+| `list_approved_prs` | 承認済みで未マージのPR一覧を返す |
+| `merge_pr` | 承認とCIの結果をサーバー側で確かめてからマージする |
+
+### 構成と権限
+
+- ホスト先：AWS（Lambda または Fargate）。ClaudeはAnthropicのクラウドから接続するため、インターネットから届くHTTPSのURLが必要です。
+- 公式の `backlog-mcp-server` はローカル実行が前提のため、HTTPで呼べる形にして使うか、上のツールを自作します。
+- Claudeへの登録：組織のオーナーがカスタムコネクタとして追加し、各メンバーが自分で接続します。
+- Backlog：Duet用の連携専用ユーザー（例：automation-bot）を作り、対象プロジェクトだけに一般ユーザー権限で参加させます。APIキーはSecrets Managerに置きます。Lambda用とユーザーを分けると、どちらの経路で処理されたかを履歴で区別できます。
+- GitHub：ブランチ保護で「承認1件以上」をマージの条件にし、`merge_pr` の確認と合わせて二重の歯止めにします。
+
+### 運用上の注意
+
+- Duetの確認は数時間おきのため、申請から処理開始まで時間がかかります。急ぎの申請にはWebhook（自動型A・B）を併用します。
+- 失敗の通知はActionsから送ります。Duetに任せると、管理者が気づくのが数時間遅れます。
+- マージは重要な操作のため、Duetは実行前に確認を求めます。確認を省く場合はDuetの「Rules」に登録します。最初の数週間は確認ありで運用します。
+- Duetの利用量はClaudeのプランの上限と共有です。
+- Backlog上の操作はすべて連携専用ユーザーの名前で残るため、コメントに「Duetにより処理、PR #番号」を残します。
+
+### 未決事項
+
+- [ ] Backlogのプランで連携専用ユーザーを追加できるか
+- [ ] マージ後にapplyが失敗したとき、誰がどう直すか
+- [ ] MCPサーバーの認証方式（OAuth、APIキー、IP制限）
